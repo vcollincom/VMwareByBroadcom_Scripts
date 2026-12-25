@@ -31,7 +31,10 @@
               e.g. for an isolated workload domain with its own SSO, unless -NoPrompt)
            b. Get-VdsNetworkMap.ps1 on the whole vCenter -> <OutputFolder>\<domain>\<domain>-*.csv
            c. New-VdsLldDiagram.ps1 -> one HTML + one draw.io LLD per cluster
-           d. Disconnect-VIServer
+           d. vSAN (unless -NoVsan): Get-VsanClusterMap.ps1 + New-VsanLldDiagram.ps1 from
+              ..\VsanLld -> one vSAN LLD (HTML + draw.io) per vSAN cluster. Domains without
+              vSAN are simply listed as "no vSAN cluster"
+           e. Disconnect-VIServer
       Or, with -VCenterServer instead of -SddcManager: no SDDC Manager, steps a to d on each
       given vCenter (vCenter only mode).
       3. <OutputFolder>\domains.csv (domain, type, vCenter, version, folder), then
@@ -122,6 +125,16 @@
 .PARAMETER NoDiagram
     Collect the CSV reports only: no LLD and no overview.
 
+.PARAMETER NoVsan
+    Skip the vSAN LLD (Get-VsanClusterMap.ps1 / New-VsanLldDiagram.ps1). The vSAN part is
+    also skipped when those scripts are not found in ..\VsanLld (or next to this script).
+
+.PARAMETER VsanOnly
+    vSAN LLD only: no network collection, no network LLD and no network overview. Same
+    sources and logins as the full run (-VcfOperations, -SddcManager or -VCenterServer, VCF SSO
+    token or credentials). Needs Get-VsanClusterMap.ps1 and New-VsanLldDiagram.ps1 in
+    ..\VsanLld (or next to this script).
+
 .PARAMETER NoPrompt
     Never ask for a credential: a vCenter whose login fails is skipped (scheduled tasks).
 
@@ -157,6 +170,13 @@
     VCF Operations and every vCenter, no other login.
 
 .EXAMPLE
+    $token = Read-Host "VCF SSO API token" -AsSecureString
+    .\Get-VcfNetworkMap.ps1 -VcfOperations ops.example.local -VcfApiToken $token -IdentityBroker vc-mgmt-a.example.local -VsanOnly -OutputFolder C:\Reports\vsan
+
+    vSAN LLD only, through VCF Operations: every vSAN cluster of every workload domain, one
+    API token, no network map.
+
+.EXAMPLE
     .\Get-VcfNetworkMap.ps1 -SddcManager sddc-manager.example.local -SddcCredential $sddc -VcfApiToken $token
 
     SDDC Manager with its own account, vCenters with the VCF SSO token.
@@ -173,8 +193,22 @@
 
 .NOTES
     Author  : Valentin Collin (valentin@vcollin.com)
-    Version : 1.2.0
+    Version : 1.6.0
     Changelog:
+      1.6.0 (2026-12-18) - Same tabs on the network pages: Index, global overview, one tab per
+                           domain (management first, then VI domains in alphabetical order), then
+                           the domain overview, the clusters of the domain and a link to its vSAN
+                           LLD. Index page: network row and vSAN row.
+      1.5.1 (2026-12-18) - vSAN tabs on two levels: one tab per domain (Index, management, VI
+                           domains in alphabetical order), then the clusters of the domain.
+      1.5.0 (2026-12-18) - vSAN tabs on the index page and on every vSAN LLD page: Index first,
+                           then the management domain, then the VI domains in alphabetical order.
+                           Compute-only clusters that mount a remote vSAN datastore are drawn
+                           (Get-VsanClusterMap 1.2.0 / New-VsanLldDiagram 1.2.0).
+      1.4.0 (2026-12-18) - -VsanOnly: vSAN LLD only (no network collection or diagrams), with
+                           every source (VCF Operations, SDDC Manager, vCenter) and login mode.
+      1.3.0 (2026-12-17) - vSAN LLD per vSAN cluster (Get-VsanClusterMap.ps1 + New-VsanLldDiagram.ps1
+                           from ..\VsanLld), vSAN links and warnings in index.html, -NoVsan.
       1.2.0 (2026-12-17) - VCF 9.1 single sign-on: -VcfApiToken, -IdentityBroker and
                            -IdentityBrokerTenant. One VCF SSO API token (VMware Identity Broker)
                            for VCF Operations and every vCenter; fallback to the credentials for a
@@ -191,7 +225,8 @@
     Requires PowerCLI (VCF.PowerCLI or VMware.PowerCLI), Windows PowerShell 5.1 or PowerShell 7+.
     VCF SSO (-VcfApiToken) needs VCF.PowerCLI 9.1+ and VCF 9.1+.
     Requires Get-VdsNetworkMap.ps1 1.1.0+, New-VdsLldDiagram.ps1 1.0.1+ and
-    New-VcfNetworkOverview.ps1 1.0.0+ in the same folder.
+    New-VcfNetworkOverview.ps1 1.0.0+ in the same folder. Optional: Get-VsanClusterMap.ps1 and
+    New-VsanLldDiagram.ps1 1.0.0+ in ..\VsanLld (or in the same folder) for the vSAN LLD.
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'Sddc')]
@@ -251,13 +286,19 @@ param(
     [switch]$NoDiagram,
 
     [Parameter(Mandatory = $false)]
+    [switch]$NoVsan,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$VsanOnly,
+
+    [Parameter(Mandatory = $false)]
     [switch]$NoPrompt,
 
     [Parameter(Mandatory = $false)]
     [switch]$SkipCertificateCheck
 )
 
-$ScriptVersion = "1.2.0"
+$ScriptVersion = "1.3.0"
 
 #region --- Helper Functions ---
 
@@ -375,7 +416,20 @@ function Connect-VCenterSso {
 $collector = Join-Path $PSScriptRoot "Get-VdsNetworkMap.ps1"
 $drawer    = Join-Path $PSScriptRoot "New-VdsLldDiagram.ps1"
 $overviewScript = Join-Path $PSScriptRoot "New-VcfNetworkOverview.ps1"
-foreach ($s in @($collector) + $(if (-not $NoDiagram) { @($drawer, $overviewScript) } else { @() })) {
+# vSAN LLD scripts: ..\VsanLld (repository layout) or next to this script
+$vsanCollector = $null; $vsanDrawer = $null
+if (-not $NoVsan) {
+    foreach ($dir in @((Join-Path (Split-Path -Parent $PSScriptRoot) "VsanLld"), $PSScriptRoot)) {
+        $c1 = Join-Path $dir "Get-VsanClusterMap.ps1"; $c2 = Join-Path $dir "New-VsanLldDiagram.ps1"
+        if ((Test-Path $c1 -PathType Leaf) -and (Test-Path $c2 -PathType Leaf)) { $vsanCollector = $c1; $vsanDrawer = $c2; break }
+    }
+    if (-not $vsanCollector) { Write-Log "vSAN scripts (Get-VsanClusterMap.ps1, New-VsanLldDiagram.ps1) not found in ..\VsanLld: no vSAN LLD." "WARN" }
+}
+if ($VsanOnly -and ($NoVsan -or -not $vsanCollector)) {
+    Write-Log "-VsanOnly needs the vSAN scripts (..\VsanLld\Get-VsanClusterMap.ps1 and New-VsanLldDiagram.ps1) and cannot be used with -NoVsan." "ERROR"
+    exit 1
+}
+foreach ($s in $(if ($VsanOnly) { @() } else { @($collector) + $(if (-not $NoDiagram) { @($drawer, $overviewScript) } else { @() }) })) {
     if (-not (Test-Path -Path $s -PathType Leaf)) {
         Write-Log "Script not found next to this one: $s" "ERROR"
         exit 1
@@ -589,7 +643,7 @@ foreach ($t in $targets) {
     Write-Log "===== Domain $($t.Domain) ($($t.Type)) - vCenter $($t.VCenter) =====" "SUCCESS"
     $safe = $t.Domain -replace '[\\/:*?"<>|]', '_'
     $domFolder = Join-Path $OutputFolder $safe
-    $entry = [PSCustomObject]@{ Domain = $t.Domain; Type = $t.Type; VCenter = $t.VCenter; Version = $t.Version; Status = ""; Clusters = @(); Csv = ""; Folder = $safe; Overview = $null }
+    $entry = [PSCustomObject]@{ Domain = $t.Domain; Type = $t.Type; VCenter = $t.VCenter; Version = $t.Version; Status = ""; Clusters = @(); Csv = ""; Folder = $safe; Overview = $null; Vsan = @(); VsanStatus = "" }
     $results.Add($entry)
 
     # Connect (a second credential is asked once if the first one fails)
@@ -621,8 +675,11 @@ foreach ($t in $targets) {
 
     try {
         if (-not (Test-Path $domFolder)) { New-Item -ItemType Directory -Path $domFolder -Force | Out-Null }
-        & $collector -vCenterServer $t.VCenter -OutputFolder $domFolder -FilePrefix $safe
         $prefix = Join-Path $domFolder $safe
+        if ($VsanOnly) {
+            $entry.Status = "vSAN only (no network map)"
+        } else {
+        & $collector -vCenterServer $t.VCenter -OutputFolder $domFolder -FilePrefix $safe
         if (-not (Test-Path "$prefix-Uplinks.csv")) {
             $entry.Status = "no network data collected"
             Write-Log "$($t.VCenter): no Uplinks report written." "ERROR"
@@ -638,6 +695,26 @@ foreach ($t in $targets) {
             if ($NoSiteAutoDetect) { $lld.NoSiteAutoDetect = $true }
             $entry.Clusters = @(& $drawer @lld)
             $entry.Status = "collected, $($entry.Clusters.Count) cluster diagram(s)"
+        }
+        }
+
+        # vSAN LLD (own try: a vSAN error must not hide the network result)
+        if ($vsanCollector) {
+            try {
+                & $vsanCollector -vCenterServer $t.VCenter -OutputFolder $domFolder -FilePrefix "$safe-vsan"
+                if (Test-Path "$prefix-vsan-VsanClusters.csv") {
+                    $entry.VsanStatus = "collected"
+                    if (-not $NoDiagram) {
+                        $entry.Vsan = @(& $vsanDrawer -InputPath "$prefix-vsan" -OutputFolder $domFolder -Format $Format -PassThru)
+                        $entry.VsanStatus = "$($entry.Vsan.Count) vSAN cluster(s)"
+                    }
+                } else {
+                    $entry.VsanStatus = "no vSAN cluster (or vSAN collection failed, see the log)"
+                }
+            } catch {
+                $entry.VsanStatus = "vSAN error: $($_.Exception.Message)"
+                Write-Log "$($t.VCenter): vSAN: $_" "ERROR"
+            }
         }
     } catch {
         $entry.Status = "error: $($_.Exception.Message)"
@@ -681,6 +758,74 @@ $rel = {
     if (-not $Path) { return "" }
     return ($Path.Substring($OutputFolder.Length).TrimStart('\', '/') -replace '\\', '/')
 }
+# vSAN tabs (index page and every vSAN LLD page): Index, management domain, then VI domains
+# in alphabetical order, clusters by name inside a domain
+$isMgmt = { param($R) "$($R.Type)" -match 'MANAGEMENT' -or ("$($R.Type)" -eq 'vCenter' -and $R.Domain -match 'm01|mgmt|management') }
+$vsanTabs = @(foreach ($r in @($results | Sort-Object @{ Expression = { if (& $isMgmt $_) { 0 } else { 1 } } }, Domain)) {
+    foreach ($v in @(@($r.Vsan) | Where-Object { $_.Html } | Sort-Object Cluster)) {
+        [ordered]@{ id = "$($v.Cluster)"; f = "$($v.File)"; g = "$($r.Domain)"; t = $(if (& $isMgmt $r) { "Management" } else { "VI" }); a = "$($v.Architecture)"; m = "$($v.Mode)"; h = $v.Hosts; v = "$($v.Vendors)"; path = (& $rel $v.Html) }
+    }
+})
+$vsanTabsHtml = ""
+if ($vsanTabs.Count) {
+    $domTabs = @($vsanTabs | Group-Object { $_.g } | Sort-Object { [array]::IndexOf(@($vsanTabs | ForEach-Object { $_.g }), $_.Name) })
+    foreach ($tab in $vsanTabs) {
+        $page = Join-Path $OutputFolder $tab.path
+        if (-not (Test-Path $page)) { continue }
+        $up = '../' * @($tab.path -split '/').Count; $up = $up.Substring(3)
+        $nav = @([ordered]@{ idx = $true; u = "${up}index.html" }) + @($vsanTabs | ForEach-Object { [ordered]@{ id = $_.id; f = $_.f; g = $_.g; t = $_.t; a = $_.a; m = $_.m; h = $_.h; v = $_.v; u = "$up$($_.path)" } })
+        $navJson = (ConvertTo-Json -InputObject @($nav) -Depth 4 -Compress) -replace '</', '<\/'
+        $html = [System.IO.File]::ReadAllText($page)
+        $html = [regex]::Replace($html, '/\*NAV\*/.*?/\*NAV\*/', [System.Text.RegularExpressions.MatchEvaluator] { param($mm) "/*NAV*/$navJson/*NAV*/" })
+        [System.IO.File]::WriteAllText($page, $html, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+# Network tabs (index page, network overviews and every network LLD page): Index, global
+# overview, one tab per domain (management first, then VI domains in alphabetical order),
+# then on a domain page: domain overview and the clusters of the domain
+$netDoms = @(foreach ($r in @($results | Sort-Object @{ Expression = { if (& $isMgmt $_) { 0 } else { 1 } } }, Domain)) {
+    $cls = @(@($r.Clusters) | Where-Object { $_.Html } | Sort-Object Cluster | ForEach-Object { [ordered]@{ id = "$($_.Cluster)"; path = (& $rel $_.Html) } })
+    $ov = if ($r.Overview -and $r.Overview.Html) { & $rel $r.Overview.Html } else { "" }
+    if (-not $cls.Count -and -not $ov) { continue }
+    $vs = @($vsanTabs | Where-Object { $_.g -eq "$($r.Domain)" } | Select-Object -First 1)
+    [ordered]@{ g = "$($r.Domain)"; t = $(if (& $isMgmt $r) { "Management" } else { "VI" }); ov = $ov; cls = $cls; vsan = $(if ($vs.Count) { $vs[0].path } else { "" }) }
+})
+$globalPath = if ($globalOverview -and $globalOverview.Html) { & $rel $globalOverview.Html } else { "" }
+$netNavHtml = {
+    param([string]$Page, [string]$CurDom)
+    $up = ""; if ($Page) { $up = '../' * @($Page -split '/').Count; $up = $up.Substring(3) }
+    $a = { param([string]$Path, [string]$Label, [string]$Small, [bool]$Cur) "<a href=`"$(ConvertTo-HtmlText "$up$Path")`"$(if ($Cur) { ' aria-current="page"' })>$(ConvertTo-HtmlText $Label)$(if ($Small) { "<small>$(ConvertTo-HtmlText $Small)</small>" })</a>" }
+    $row1 = (& $a "index.html" "Index" "" (-not $Page)) + $(if ($globalPath) { & $a $globalPath "Overview" "every domain" ($Page -eq $globalPath) }) +
+        (($netDoms | ForEach-Object { & $a $(if ($_.ov) { $_.ov } else { $_.cls[0].path }) $_.g "$($_.t) · $(@($_.cls).Count) cluster$(if (@($_.cls).Count -gt 1) { 's' })" ($_.g -eq $CurDom) }) -join '')
+    $html = "<nav class=`"ntabs`"><span class=`"lbl`">Network</span>$row1</nav>"
+    $d = $netDoms | Where-Object { $_.g -eq $CurDom } | Select-Object -First 1
+    if ($d) {
+        $row2 = $(if ($d.ov) { & $a $d.ov "Domain overview" "" ($Page -eq $d.ov) }) + ((@($d.cls) | ForEach-Object { & $a $_.path $_.id "" ($Page -eq $_.path) }) -join '') + $(if ($d.vsan) { & $a $d.vsan "vSAN LLD" "" $false })
+        $html += "<nav class=`"ntabs sub`">$row2</nav>"
+    }
+    return $html
+}
+$netNavCss = '.ntabs{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:10px 0 0}.ntabs .lbl{font:700 11px "Segoe UI",sans-serif;letter-spacing:.6px;text-transform:uppercase;color:#8fb3d6;margin-right:4px}.ntabs a{font:600 13.5px "Segoe UI",sans-serif;padding:5px 14px;border-radius:16px;background:#1d3b5c;color:#c9e4f7;text-decoration:none;border:1px solid #33577d}.ntabs a[aria-current=page]{background:#3b78c4;color:#fff;border-color:#3b78c4}.ntabs small{display:inline;font-weight:400;font-size:11px;opacity:.85;margin-left:6px;color:inherit}.ntabs.sub a{font-size:12.5px;padding:4px 12px;border-radius:8px;background:#12304f}.ntabs.sub a[aria-current=page]{background:#e8eff6;color:#0a2540;border-color:#e8eff6}'
+$netPages = @()
+if ($globalPath) { $netPages += [ordered]@{ path = $globalPath; dom = "" } }
+foreach ($d in $netDoms) {
+    if ($d.ov) { $netPages += [ordered]@{ path = $d.ov; dom = $d.g } }
+    foreach ($c in @($d.cls)) { $netPages += [ordered]@{ path = $c.path; dom = $d.g } }
+}
+foreach ($np in $netPages) {
+    $page = Join-Path $OutputFolder $np.path
+    if (-not (Test-Path $page)) { continue }
+    $html = [System.IO.File]::ReadAllText($page)
+    if ($html -notmatch '<p id="sub"></p>') { continue }
+    $navBlock = & $netNavHtml $np.path $np.dom
+    $html = $html.Replace('</style>', "$netNavCss</style>").Replace('<p id="sub"></p>', "<p id=`"sub`"></p>$navBlock")
+    [System.IO.File]::WriteAllText($page, $html, (New-Object System.Text.UTF8Encoding($false)))
+}
+$vsanTabsHtml = ""
+if ($vsanTabs.Count) {
+    $idxPill = if ($netDoms.Count) { "" } else { "<a href=`"index.html`" aria-current=`"page`">Index</a>" }
+    $vsanTabsHtml = "<nav class=`"dtabs`"><span class=`"lbl`">vSAN</span>$idxPill" + (($domTabs | ForEach-Object { $first = $_.Group[0]; "<a href=`"$(ConvertTo-HtmlText $first.path)`">$(ConvertTo-HtmlText $_.Name)<small>$(ConvertTo-HtmlText "$($first.t) · $($_.Count) cluster$(if ($_.Count -gt 1) { 's' })")</small></a>" }) -join '') + "</nav>"
+}
 $rows = foreach ($r in $results) {
     $clusterRows = if (@($r.Clusters).Count) {
         (@($r.Clusters) | ForEach-Object {
@@ -698,7 +843,20 @@ $rows = foreach ($r in $results) {
         if ($r.Overview.DrawIo) { $ovLinks += "<a href=`"$(ConvertTo-HtmlText (& $rel $r.Overview.DrawIo))`">overview draw.io</a>" }
         if ($ovLinks.Count) { $csv += " · " + ($ovLinks -join ' · ') }
     }
-    "<section><h2>$(ConvertTo-HtmlText $r.Domain) <small>$(ConvertTo-HtmlText $r.Type)</small></h2><p>vCenter $(ConvertTo-HtmlText $r.VCenter) $(ConvertTo-HtmlText $r.Version) · $(ConvertTo-HtmlText $r.Status)$csv</p><table><thead><tr><th>Cluster</th><th>Hosts</th><th>Sites</th><th>Checks</th><th>LLD</th></tr></thead><tbody>$clusterRows</tbody></table></section>"
+    $vsanBlock = ""
+    if (@($r.Vsan).Count) {
+        $vsanRows = (@($r.Vsan) | ForEach-Object {
+            $links = @()
+            if ($_.Html)   { $links += "<a href=`"$(ConvertTo-HtmlText (& $rel $_.Html))`">HTML</a>" }
+            if ($_.DrawIo) { $links += "<a href=`"$(ConvertTo-HtmlText (& $rel $_.DrawIo))`">draw.io</a>" }
+            $warn = if ($_.Warnings -gt 0) { "<span class=`"w`">$($_.Warnings) warning(s)</span><small>$(ConvertTo-HtmlText ($_.Findings -join ' · '))</small>" } else { "<span class=`"ok`">no warning</span>" }
+            "<tr><td>$(ConvertTo-HtmlText $_.Cluster)</td><td>$(ConvertTo-HtmlText "$($_.Architecture) · $($_.Mode)")</td><td>$($_.Hosts)</td><td>$warn</td><td>$($links -join ' · ')</td></tr>"
+        }) -join ''
+        $vsanBlock = "<h3>vSAN</h3><table><thead><tr><th>Cluster</th><th>vSAN</th><th>Hosts</th><th>Checks</th><th>vSAN LLD</th></tr></thead><tbody>$vsanRows</tbody></table>"
+    } elseif ($r.VsanStatus) {
+        $vsanBlock = "<h3>vSAN</h3><p>$(ConvertTo-HtmlText $r.VsanStatus)</p>"
+    }
+    "<section><h2>$(ConvertTo-HtmlText $r.Domain) <small>$(ConvertTo-HtmlText $r.Type)</small></h2><p>vCenter $(ConvertTo-HtmlText $r.VCenter) $(ConvertTo-HtmlText $r.Version) · $(ConvertTo-HtmlText $r.Status)$csv</p>$(if (-not $VsanOnly) { "<table><thead><tr><th>Cluster</th><th>Hosts</th><th>Sites</th><th>Checks</th><th>LLD</th></tr></thead><tbody>$clusterRows</tbody></table>" })$vsanBlock</section>"
 }
 $globalBlock = ""
 if ($globalOverview) {
@@ -710,19 +868,24 @@ if ($globalOverview) {
 }
 $sourceName = if ($sddcMode) { $SddcManager } elseif ($opsMode) { $VcfOperations } else { $VCenterServer -join ', ' }
 $sourceText = if ($sddcMode) { "SDDC Manager $SddcManager" } elseif ($opsMode) { "VCF Operations $VcfOperations" } else { "vCenter $($VCenterServer -join ', ')" }
+$mapTitle = if ($VsanOnly) { "VCF vSAN map" } else { "VCF network map" }
 $index = @"
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>VCF network map - $(ConvertTo-HtmlText $sourceName)</title>
+<title>$mapTitle - $(ConvertTo-HtmlText $sourceName)</title>
 <style>
 body{margin:0;font:15px/1.5 "Segoe UI",system-ui,sans-serif;color:#0a2540;background:#fff}
 header{background:#0a2540;color:#fff;padding:22px 28px}h1{font-weight:300;font-size:32px;margin:0 0 4px}header p{margin:0;color:#c9e4f7}
-main{padding:10px 28px 40px;max-width:1200px}section{margin:26px 0}h2{font-size:22px;margin:0 0 2px}h2 small{font-size:13px;color:#4b6178;font-weight:400}
+main{padding:10px 28px 40px;max-width:1200px}section{margin:26px 0}h3{font-size:16px;margin:16px 0 4px}h2{font-size:22px;margin:0 0 2px}h2 small{font-size:13px;color:#4b6178;font-weight:400}
 p{margin:0 0 10px;color:#4b6178}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #d8e2ec;vertical-align:top}th{color:#4b6178;font-weight:600}
-a{color:#0b62c4}.w{color:#c0264f;font-weight:600}.ok{color:#178a5a}small{display:block;color:#4b6178}
+a{color:#0b62c4}.w{color:#c0264f;font-weight:600}
+$netNavCss
+.dtabs .lbl{font:700 11px "Segoe UI",sans-serif;letter-spacing:.6px;text-transform:uppercase;color:#8fb3d6;margin-right:4px;align-self:center}
+.dtabs{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}.dtabs a{font:600 13.5px "Segoe UI",sans-serif;padding:5px 14px;border-radius:16px;background:#1d3b5c;color:#c9e4f7;text-decoration:none;border:1px solid #33577d}.dtabs a[aria-current=page]{background:#3b78c4;color:#fff;border-color:#3b78c4}.dtabs small{display:inline;font-weight:400;font-size:11px;opacity:.85;margin-left:6px;color:inherit}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 -22px}.tabs a{font:600 13px "Segoe UI",sans-serif;padding:5px 12px;border-radius:8px 8px 0 0;background:#1d3b5c;color:#c9e4f7;text-decoration:none}.tabs a[aria-current=page]{background:#fff;color:#0a2540}.tabs small{display:block;font-weight:400;font-size:11px;opacity:.8;color:inherit}.ok{color:#178a5a}small{display:block;color:#4b6178}
 footer{color:#4b6178;font-size:12px;padding:0 28px 30px}
 </style></head><body>
-<header><h1>VCF network map</h1><p>$(ConvertTo-HtmlText $sourceText) · $($results.Count) $(if ($sddcMode -or $opsMode) { 'workload domain(s)' } else { 'vCenter(s)' }) · generated $(Get-Date -Format 'yyyy-MM-dd HH:mm')</p></header>
+<header><h1>$mapTitle</h1><p>$(ConvertTo-HtmlText $sourceText) · $($results.Count) $(if ($sddcMode -or $opsMode) { 'workload domain(s)' } else { 'vCenter(s)' }) · generated $(Get-Date -Format 'yyyy-MM-dd HH:mm')</p>$(if ($netDoms.Count) { & $netNavHtml "" "" })$vsanTabsHtml</header>
 <main>$globalBlock$($rows -join "`n")</main>
 <footer>Get-VcfNetworkMap $ScriptVersion · Made by <a href="mailto:valentin@vcollin.com">valentin@vcollin.com</a> · &copy; $((Get-Date).Year) Valentin Collin</footer>
 </body></html>
@@ -736,9 +899,9 @@ $indexPath = Join-Path $OutputFolder "index.html"
 
 Write-Log "===== SUMMARY =====" "SUCCESS"
 foreach ($r in $results) {
-    $lvl = if ($r.Status -like "collected*") { "SUCCESS" } else { "ERROR" }
+    $lvl = if ($r.Status -like "collected*" -or ($VsanOnly -and $r.Status -like "vSAN only*" -and $r.VsanStatus -match 'vSAN cluster\(s\)|^collected')) { "SUCCESS" } else { "ERROR" }
     $warn = (@($r.Clusters) | Measure-Object -Property Warnings -Sum).Sum
-    Write-Log "$($r.Domain) ($($r.VCenter)): $($r.Status)$(if ($warn) { ", $warn warning(s)" })" $lvl
+    Write-Log "$($r.Domain) ($($r.VCenter)): $($r.Status)$(if ($warn) { ", $warn warning(s)" })$(if ($r.VsanStatus) { " · vSAN: $($r.VsanStatus)" })" $lvl
 }
 Write-Log "Index: $indexPath" "SUCCESS"
 if ($globalOverview -and $globalOverview.Html) { Write-Log "Overview: $($globalOverview.Html)" "SUCCESS" }
